@@ -9,15 +9,14 @@ class AdvancedPrompting:
         return {"required": {
             "clip": ("CLIP",),
             "text": ("STRING", {"multiline": True, "dynamicPrompts": True}),
-            "token_normalization": (["none", "length", "mean", "length+mean"],),
         }}
 
     RETURN_TYPES = ("CONDITIONING",)
     FUNCTION = "encode"
     CATEGORY = "conditioning/advanced"
 
-    def encode(self, clip, text, token_normalization):
-        return (encode_prompt(clip, text, token_normalization),)
+    def encode(self, clip, text):
+        return (encode_prompt(clip, text),)
 
 
 NODE_CLASS_MAPPINGS = {"AdvancedPrompting": AdvancedPrompting}

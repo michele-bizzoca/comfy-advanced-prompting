@@ -2,7 +2,6 @@
 import math
 import re
 from collections import defaultdict
-import numpy as np
 
 _WEIGHT = re.compile(r"(?<!\\)(:::|::|:)\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*$")
 
@@ -132,33 +131,11 @@ def differential_encode(tokens, weights, word_ids, encode_func, scopes=None, mas
     return final, base_pooled
 
 
-def normalize_weights(weights, word_ids, mode):
-    """Normalize meaningful token weights without changing special tokens."""
-    if mode not in ("none", "length", "mean", "length+mean"):
-        raise ValueError(f"Unknown normalization: {mode}")
-    weights = [[float(w) for w in chunk] for chunk in weights]
-    if "length" in mode:
-        ids = [wid for chunk in word_ids for wid in chunk if wid]
-        counts = dict(zip(*np.unique(ids, return_counts=True))) if ids else {}
-        weights = [[1 + (w - 1) / math.sqrt(counts[wid]) if wid else w
-                    for w, wid in zip(chunk, ids_chunk)]
-                   for chunk, ids_chunk in zip(weights, word_ids)]
-    if "mean" in mode:
-        meaningful = [w for chunk, ids_chunk in zip(weights, word_ids)
-                      for w, wid in zip(chunk, ids_chunk) if wid]
-        if meaningful:
-            delta = 1 - float(np.mean(meaningful))
-            weights = [[w + delta if wid else w
-                        for w, wid in zip(chunk, ids_chunk)]
-                       for chunk, ids_chunk in zip(weights, word_ids)]
-    return weights
-
-
-def encode_prompt(clip, text, token_normalization="none"):
+def encode_prompt(clip, text):
     """Return ComfyUI conditioning; ordinary prompts use the native path."""
     _, _, markers = scope_prompts(text)
     custom = any(scope != "comfy" for scope in markers.values())
-    if not custom and token_normalization == "none":
+    if not custom:
         return clip.encode_from_tokens_scheduled(clip.tokenize(text))
 
     tokenized, scopes = tokenize_scoped(clip, text)
@@ -166,15 +143,8 @@ def encode_prompt(clip, text, token_normalization="none"):
     for key, batches in tokenized.items():
         tokens = [[token for token, _, _ in chunk] for chunk in batches]
         word_ids = [[wid for _, _, wid in chunk] for chunk in batches]
-        weights = normalize_weights([[w for _, w, _ in chunk] for chunk in batches],
-                                    word_ids, token_normalization)
+        weights = [[w for _, w, _ in chunk] for chunk in batches]
         prepared[key] = (tokens, weights, word_ids)
-
-    if not custom:
-        normalized = {key: [[(t, w) for t, w in zip(row, wr)]
-                            for row, wr in zip(tokens, weights)]
-                      for key, (tokens, weights, _) in prepared.items()}
-        return clip.encode_from_tokens_scheduled(normalized)
 
     # SDXL's two encoders have independent token layouts. Project each
     # differential change into its own stream before concatenating them.

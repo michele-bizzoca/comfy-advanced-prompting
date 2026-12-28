@@ -6,7 +6,7 @@ Control **how** a concept is weighted directly in your prompt, independently of 
 
 Extract the extension folder into `ComfyUI/custom_nodes/` and restart ComfyUI. The node has its own identifier; it does not replace nodes from the original Advanced CLIP extension. Remove any older experimental version of this modified extension before installing.
 
-Add **Advanced Prompting**, connect the CLIP model, and write your prompt. No weighting-mode selector is needed: the separator chooses the method per concept. Start with **Token Normalization = none**.
+Add **Advanced Prompting**, connect the CLIP model, and write your prompt. No weighting-mode selector is needed: the separator chooses the method per concept.
 
 ## Three levels of weighting
 
@@ -24,7 +24,7 @@ The same distinction applies to attenuation, for example:
 1girl, portrait, (gold earring:1.4), (blue eyes::0.6), (sunlight:::0.5)
 ```
 
-With normalization set to `none`, prompts that use only ordinary ComfyUI weighting follow the native encoding path; no additional masked encodings are needed. Weight 1 leaves the corresponding group unchanged.
+Prompts that use only ordinary ComfyUI weighting follow the native encoding path; no additional masked encodings are needed. Weight 1 leaves the corresponding group unchanged.
 
 ## Mathematical definition
 
@@ -44,17 +44,6 @@ The same expression applies to attenuation and amplification. For a single conte
 With several differential groups, the corrections are additive and measured from the same baseline. This is a finite-difference approximation, not an orthogonal decomposition of concepts. The image model remains nonlinear, so the separator count does not guarantee a strict ordering of visual intensity.
 
 For SDXL, CLIP-L and CLIP-G are treated independently according to their respective token layouts. The pooled output is preserved from the baseline encoding.
-
-## Token normalization
-
-These settings are applied before weight interpretation.
-
-- **none:** retain the specified weights.
-- **length:** for a word represented by n tokens, scale its deviation from 1 by 1/sqrt(n).
-- **mean:** shift the meaningful token weights so their average is 1.
-- **length+mean:** combine both operations.
-
-Groups with different effective weights after normalization are processed separately. Use `none` for direct comparison with native ComfyUI weighting.
 
 ## Testing and limitations
 
