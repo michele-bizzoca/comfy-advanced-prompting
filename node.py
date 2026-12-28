@@ -1,22 +1,19 @@
 from importlib import import_module
 
-encode_prompt = import_module(".advanced-prompting", __package__).encode_prompt
+patch_clip = import_module(".advanced-prompting", __package__).patch_clip
 
 
 class AdvancedPrompting:
     @classmethod
     def INPUT_TYPES(cls):
-        return {"required": {
-            "clip": ("CLIP",),
-            "text": ("STRING", {"multiline": True, "dynamicPrompts": True}),
-        }}
+        return {"required": {"clip": ("CLIP",)}}
 
-    RETURN_TYPES = ("CONDITIONING",)
-    FUNCTION = "encode"
+    RETURN_TYPES = ("CLIP",)
+    FUNCTION = "patch"
     CATEGORY = "conditioning/advanced"
 
-    def encode(self, clip, text):
-        return (encode_prompt(clip, text),)
+    def patch(self, clip):
+        return (patch_clip(clip),)
 
 
 NODE_CLASS_MAPPINGS = {"AdvancedPrompting": AdvancedPrompting}

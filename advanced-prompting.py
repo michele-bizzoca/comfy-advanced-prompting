@@ -2,6 +2,7 @@
 import math
 import re
 from collections import defaultdict
+from functools import partial
 
 _WEIGHT = re.compile(r"(?<!\\)(:::|::|:)\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*$")
 
@@ -54,65 +55,99 @@ def scope_prompts(text):
     return canonical, shadow, markers
 
 
-def tokenize_scoped(clip, text):
-    canonical, shadow, markers = scope_prompts(text)
-    tokens = clip.tokenize(canonical, return_word_ids=True)
-    if not markers:
-        return tokens, {}
-    marked = clip.tokenize(shadow, return_word_ids=True)
-    scopes = {}
-    if set(tokens) != set(marked):
-        raise ValueError("Differential tokenizer produced different encoder keys.")
-    for key, batches in tokens.items():
-        alternate = marked[key]
-        if len(batches) != len(alternate):
-            raise ValueError("Differential tokenizer produced different chunk counts.")
-        scopes[key] = []
-        for batch, other in zip(batches, alternate):
-            if len(batch) != len(other):
-                raise ValueError("Differential tokenizer produced different token counts.")
-            group = []
-            for (token, _, wid), (token2, marker, wid2) in zip(batch, other):
-                if wid != wid2 or (isinstance(token, int) and isinstance(token2, int) and token != token2):
-                    raise ValueError("Differential tokenizer token alignment failed.")
-                if wid == 0:
-                    group.append(None)
-                elif marker in markers:
-                    group.append((int(marker), markers[marker]))
-                elif marker == 1:
-                    group.append((-int(wid), "comfy"))
-                else:
-                    raise ValueError("Unrecognized differential scope marker.")
-            scopes[key].append(group)
-    return tokens, scopes
+class ScopedPair(tuple):
+    """Native token tuple with differential metadata, preserved by list operations."""
+
+    def __new__(cls, values, group, scope):
+        obj = super().__new__(cls, values)
+        obj.group = group
+        obj.scope = scope
+        return obj
+
+    def __getnewargs__(self):
+        return tuple(self), self.group, self.scope
 
 
-def differential_encode(tokens, weights, word_ids, encode_func, scopes=None, mask_token=266):
-    """Native Comfy weighting plus additive local/contextual differential deltas.
+class PromptTokenizer:
+    """A per-CLIP tokenizer facade; CLIP.clone carries the tokenizer forward."""
 
-    Colon-one and implicit weights stay on the native CLIP encoding path.
-    Colon-two and colon-three groups are encoded at unit weight in the base.
-    Their direction is the difference to the corresponding masked encoding.
-    """
+    def __init__(self, base):
+        self.base = base
+
+    def __getattr__(self, name):
+        return getattr(self.base, name)
+
+    def tokenize_with_weights(self, text, return_word_ids=False, **kwargs):
+        if "::" not in text:
+            return self.base.tokenize_with_weights(text, return_word_ids, **kwargs)
+        canonical, shadow, markers = scope_prompts(text)
+        if not any(scope != "comfy" for scope in markers.values()):
+            return self.base.tokenize_with_weights(text, return_word_ids, **kwargs)
+
+        tokens = self.base.tokenize_with_weights(canonical, True, **kwargs)
+        marked = self.base.tokenize_with_weights(shadow, True, **kwargs)
+        if set(tokens) != set(marked):
+            raise ValueError("Differential tokenizer produced different encoder keys.")
+        result = {}
+        for key, batches in tokens.items():
+            alternate = marked[key]
+            if len(batches) != len(alternate):
+                raise ValueError("Differential tokenizer produced different chunk counts.")
+            result[key] = []
+            for batch, other in zip(batches, alternate):
+                if len(batch) != len(other):
+                    raise ValueError("Differential tokenizer produced different token counts.")
+                row = []
+                for (token, weight, wid), (token2, marker, wid2) in zip(batch, other):
+                    if wid != wid2 or (isinstance(token, int) and isinstance(token2, int) and token != token2):
+                        raise ValueError("Differential tokenizer token alignment failed.")
+                    pair = (token, weight, wid) if return_word_ids else (token, weight)
+                    scope = markers.get(marker, "comfy")
+                    if wid and scope in ("local", "contextual"):
+                        pair = ScopedPair(pair, int(marker), scope)
+                    elif wid and marker not in markers and marker != 1:
+                        raise ValueError("Unrecognized differential scope marker.")
+                    row.append(pair)
+                result[key].append(row)
+        return result
+
+
+def has_differential(batches):
+    return any(isinstance(pair, ScopedPair) for batch in batches for pair in batch)
+
+
+def differential_encode(batches, encode_func, mask_token=266):
+    """Apply group deltas to an already active native or NegPiP encoder."""
+    if not has_differential(batches):
+        return encode_func(batches)
+
     groups = defaultdict(list)
     offset = 0
     base_tokens = []
-    for i, batch in enumerate(tokens):
-        encoded = []
-        for j, token in enumerate(batch):
-            wid, weight = word_ids[i][j], float(weights[i][j])
+    for batch in batches:
+        row = []
+        for j, pair in enumerate(batch):
+            token, weight = pair[:2]
+            weight = float(weight)
             if not math.isfinite(weight):
                 raise ValueError("Differential weights must be finite.")
-            group, scope = scopes[i][j] if scopes and wid else (-int(wid), "comfy")
-            custom = wid and scope in ("local", "contextual")
-            encoded.append((token, 1.0 if custom else weight))
+            custom = isinstance(pair, ScopedPair)
+            row.append((token, 1.0 if custom else weight))
             if custom and weight != 1.0:
-                groups[(group, scope, weight)].append(offset + j)
-        base_tokens.append(encoded)
+                groups[(pair.group, pair.scope, weight)].append(offset + j)
+        base_tokens.append(row)
         offset += len(batch)
-    base_emb, base_pooled = encode_func(base_tokens)
+
+    base = encode_func(base_tokens)
     if not groups:
-        return base_emb, base_pooled
+        return base
+
+    base_emb = base[0]
+    # NegPiP interleaves a key and a value row for each token. Determine
+    # the layout from the active encoder, not from node order or weight sign.
+    if not offset or base_emb.shape[1] not in (offset, 2 * offset):
+        raise ValueError("Unsupported text encoder token layout for differential weighting.")
+    stride = base_emb.shape[1] // offset
     final = base_emb.clone()
     for (_, scope, weight), positions in groups.items():
         selected = set(positions)
@@ -122,61 +157,54 @@ def differential_encode(tokens, weights, word_ids, encode_func, scopes=None, mas
             masked.append([(mask_token, 1.0) if idx + j in selected else pair
                            for j, pair in enumerate(batch)])
             idx += len(batch)
-        masked_emb, _ = encode_func(masked)
+        masked_emb = encode_func(masked)[0]
+        if masked_emb.shape != base_emb.shape:
+            raise ValueError("Differential masked encoding changed the tensor shape.")
         delta = (weight - 1.0) * (base_emb - masked_emb)
         if scope == "contextual":
             final += delta
         else:
-            final[:, positions, :] += delta[:, positions, :]
-    return final, base_pooled
+            rows = [stride * pos + k for pos in positions for k in range(stride)]
+            final[:, rows, :] += delta[:, rows, :]
+    return (final, *base[1:])
 
 
-def encode_prompt(clip, text):
-    """Return ComfyUI conditioning; ordinary prompts use the native path."""
-    _, _, markers = scope_prompts(text)
-    custom = any(scope != "comfy" for scope in markers.values())
-    if not custom:
-        return clip.encode_from_tokens_scheduled(clip.tokenize(text))
+def encode_patched(model, original, tokens):
+    """Run inside ComfyUI's native model loading, hooks and scheduling."""
+    if not any(has_differential(batches) for batches in tokens.values()):
+        return original(tokens)
 
-    tokenized, scopes = tokenize_scoped(clip, text)
-    prepared = {}
-    for key, batches in tokenized.items():
-        tokens = [[token for token, _, _ in chunk] for chunk in batches]
-        word_ids = [[wid for _, _, wid in chunk] for chunk in batches]
-        weights = [[w for _, w, _ in chunk] for chunk in batches]
-        prepared[key] = (tokens, weights, word_ids)
-
-    # SDXL's two encoders have independent token layouts. Project each
-    # differential change into its own stream before concatenating them.
-    model = clip.cond_stage_model
-    keys = set(prepared)
-    if keys <= {"l", "g"} and keys and all(hasattr(model, "clip_" + k) for k in keys):
-        from comfy import model_management
+    keys = set(tokens)
+    if keys == {"l", "g"} and hasattr(model, "clip_l") and hasattr(model, "clip_g"):
         import torch
-        if getattr(clip, "layer_idx", None) is not None:
-            if hasattr(model, "set_clip_options"):
-                model.set_clip_options({"layer": clip.layer_idx})
-            else:
-                model.clip_layer(clip.layer_idx)
-        model_management.load_model_gpu(clip.patcher)
-        encoded, pooled = [], None
-        for key in ("l", "g"):
-            if key not in prepared:
-                continue
-            def encode(pairs, key=key):
-                result = getattr(model, "clip_" + key).encode_token_weights(pairs)
-                return result[0], result[1]
-            tokens, weights, word_ids = prepared[key]
-            emb, p = differential_encode(tokens, weights, word_ids, encode, scopes.get(key))
-            encoded.append(emb)
-            if key == "g" or len(keys) == 1:
-                pooled = p
-        embeddings = torch.cat(encoded, dim=-1) if len(encoded) > 1 else encoded[0]
-    elif keys == {"l"}:
-        tokens, weights, word_ids = prepared["l"]
-        def encode(pairs):
-            return clip.encode_from_tokens({"l": pairs}, return_pooled=True)[:2]
-        embeddings, pooled = differential_encode(tokens, weights, word_ids, encode, scopes.get("l"))
-    else:
-        raise ValueError("Differential groups are supported for SDXL and single CLIP-L encoders.")
-    return [[embeddings, {"pooled_output": pooled}]]
+        # Resolve the current child methods at inference time: NegPiP installs
+        # its own object patches here, and LoRAs use the active model weights.
+        l = differential_encode(tokens["l"], model.clip_l.encode_token_weights)
+        g = differential_encode(tokens["g"], model.clip_g.encode_token_weights)
+        cut_to = min(l[0].shape[1], g[0].shape[1])
+        return torch.cat([l[0][:, :cut_to], g[0][:, :cut_to]], dim=-1), g[1]
+    if len(keys) == 1 and keys <= {"l", "g"}:
+        key = next(iter(keys))
+        return differential_encode(tokens[key], lambda pairs: original({key: pairs}))
+    raise ValueError("Differential groups are supported for SDXL and single CLIP-L/G encoders.")
+
+
+PATCH_KEY = "advanced_prompting"
+
+
+def patch_clip(clip):
+    patched = clip.clone()
+    if patched.patcher.model_options.get(PATCH_KEY):
+        return patched
+    # CLIP.clone preserves the tokenizer reference; replace only this clone's
+    # reference, not the shared tokenizer or any method on a global class.
+    patched.tokenizer = PromptTokenizer(patched.tokenizer)
+    # ModelPatcher.clone copies object patches (including through LoRA and
+    # NegPiP nodes). NegPiP patches child encoders, not this root method.
+    original = patched.patcher.get_model_object("encode_token_weights")
+    patched.patcher.add_object_patch(
+        "encode_token_weights",
+        partial(encode_patched, patched.patcher.model, original),
+    )
+    patched.patcher.model_options[PATCH_KEY] = True
+    return patched
